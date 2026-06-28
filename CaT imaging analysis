@@ -1,0 +1,246 @@
+# ==============================
+# 0. USER OPTIONS
+# ==============================
+use_poly_drift <- F# TRUE = polynomial drift correction
+poly_order <-2   # Polynomial order if enabled
+
+k <- 3           # smoothing window
+min_peak_distance <- 25   # peak detection
+baseline_window_pre <- 25 # points before peak
+decay_window_post <- 50   # points after peak
+
+# ==============================
+# 1. Load libraries
+# ==============================
+install.packages(c("zoo", "pracma", "signal", "openxlsx"))
+library(zoo)
+library(pracma)
+library(signal)
+library(openxlsx)
+
+# ==============================
+# 2. Load data
+# ==============================
+data <- read.csv("___.csv", header = TRUE)
+head(data)
+
+data <- data[!is.na(data$_____            ) &
+               !is.na(data$_____           ), ]
+time <- data$_____        
+raw_signal <- data$_____         
+
+plot(time, raw_signal, type="l", col="black",
+     main="Raw Ca2+ signal",
+     xlab="Time (s)", ylab="Fluorescence (a.u.)")
+
+# ==============================
+# 3. OPTIONAL POLYNOMIAL DRIFT CORRECTION
+# ==============================
+if (use_poly_drift) {
+  
+  fit <- lm(raw_signal ~ stats::poly(time, poly_order))
+  baseline <- predict(fit, newdata = data.frame(time = time))
+  signal_use <- raw_signal - baseline
+  
+  plot(time, raw_signal, type="l", col="black", lwd=1.2,
+       main=paste0("Polynomial drift correction (order=", poly_order, ")"),
+       xlab="Time (s)", ylab="Fluorescence")
+  lines(time, baseline, col="red", lwd=2)
+  legend("topright", c("Raw", "Poly baseline"),
+         col=c("black","red"), lwd=c(1.2,2))
+  
+} else {
+  
+  baseline <- rep(0, length(raw_signal))
+  signal_use <- raw_signal
+  
+  plot(time, signal_use, type="l", col="black", lwd=1.2,
+       main="No drift correction applied",
+       xlab="Time (s)", ylab="Fluorescence")
+}
+
+# ==============================
+# 4. DeltaF/F0 and zero baseline
+# ==============================
+F0 <- min(signal_use, na.rm = TRUE)
+data$deltaF_F0 <- (signal_use - F0) / abs(F0)
+
+baseline_mean <- mean(data$deltaF_F0[time < 0.1], na.rm = TRUE)
+data$zeroed <- data$deltaF_F0 - baseline_mean
+
+plot(time, data$zeroed, type="l", col="red",
+     main="Zeroed ΔF/F0",
+     xlab="Time (s)", ylab="DeltaF/F0")
+# ==============================
+# 5. Smooth signal
+# ==============================
+data$smoothed <- rollmean(data$zeroed, k = k, fill = NA, align = "center")
+
+plot(time, data$smoothed, type="l", col="blue",
+     main="Smoothed signal",
+     xlab="Time (s)", ylab="DeltaF/F0")
+
+smoothed_export <- data.frame(
+  time = time,
+  smoothed_signal = data$smoothed
+)
+
+write.csv(
+  smoothed_export,
+  "_____.csv",
+  row.names = FALSE
+)
+# ==============================
+# 6. Peak detection
+# ==============================
+peaks <- findpeaks(data$smoothed,
+                   minpeakheight = 0,
+                   minpeakdistance = min_peak_distance)
+
+peaks_df <- as.data.frame(peaks)
+colnames(peaks_df) <- c("amplitude", "peak_idx", "start_idx", "end_idx")
+peaks_df <- peaks_df[order(peaks_df$peak_idx), ]
+peaks_df
+n_peaks <- nrow(peaks_df)
+n_peaks
+# ==============================
+# 7. Per-transient analysis
+# ==============================
+dt <- mean(diff(time))
+
+local_baseline <- amplitude <- rise_s <- decay_s <- tau_s <-
+  CaTD20_s <- CaTD50_s <- CaTD80_s <- numeric(n_peaks)
+
+calc_CaTD_indices <- function(signal, peak_idx, baseline_val, perc) {
+  peak_val <- signal[peak_idx]
+  target <- baseline_val + (1 - perc) * (peak_val - baseline_val)
+  
+  up_idx <- peak_idx -
+    which(signal[1:peak_idx] <= target)[1] + 1
+  
+  down_idx <- peak_idx +
+    which(signal[peak_idx:length(signal)] <= target)[1] - 1
+  
+  c(up_idx, down_idx)
+}
+
+for (i in seq_len(n_peaks)) {
+  
+  pk <- peaks_df$peak_idx[i]
+  pre_idx <- max(1, pk - baseline_window_pre)
+  post_idx <- min(length(data$smoothed), pk + decay_window_post)
+  
+  local_baseline[i] <- min(data$smoothed[pre_idx:pk], na.rm = TRUE)
+  amplitude[i] <- data$smoothed[pk] - local_baseline[i]
+  
+  half_max <- local_baseline[i] + 0.5 * amplitude[i]
+  
+  rise_idx <- pre_idx +
+    which(data$smoothed[pre_idx:pk] >= half_max)[1] - 1
+  rise_s[i] <- (pk - rise_idx) * dt
+  
+  decay_idx <- pk +
+    which(data$smoothed[pk:post_idx] <= half_max)[1] - 1
+  decay_s[i] <- (decay_idx - pk) * dt
+  
+  y_decay <- data$smoothed[pk:post_idx]
+  t_decay <- time[pk:post_idx] - time[pk]
+  
+  keep <- !is.na(y_decay)
+  y_decay <- y_decay[keep]
+  t_decay <- t_decay[keep]
+  
+  if (length(y_decay) >= 5) {
+    fit_exp <- try(
+      nls(y_decay ~ local_baseline[i] + a * exp(-t_decay / tau),
+          start = list(a = amplitude[i], tau = decay_s[i]),
+          control = nls.control(maxiter = 500)),
+      silent = TRUE
+    )
+    tau_s[i] <- ifelse(class(fit_exp) == "nls",
+                       coef(fit_exp)["tau"], NA)
+  } else {
+    tau_s[i] <- NA
+  }
+  
+  CaTD20_s[i] <- diff(time[calc_CaTD_indices(data$smoothed, pk,
+                                             local_baseline[i], 0.2)])
+  CaTD50_s[i] <- diff(time[calc_CaTD_indices(data$smoothed, pk,
+                                             local_baseline[i], 0.5)])
+  CaTD80_s[i] <- diff(time[calc_CaTD_indices(data$smoothed, pk,
+                                             local_baseline[i], 0.8)])
+}
+
+# ==============================
+# 8. Save results
+# ==============================
+peaks_df$local_baseline <- local_baseline
+peaks_df$amplitude_local <- amplitude
+peaks_df$rise_s <- rise_s
+peaks_df$decay_s <- decay_s
+peaks_df$tau_s <- tau_s
+peaks_df$CaTD20_s <- CaTD20_s
+peaks_df$CaTD50_s <- CaTD50_s
+peaks_df$CaTD80_s <- CaTD80_s
+
+total_time <- max(time) - min(time)
+frequency <- n_peaks / total_time
+
+summary_list <- list(
+  n_transients = n_peaks,
+  frequency_Hz = frequency,
+  mean_amplitude = mean(amplitude, na.rm = TRUE),
+  mean_rise_s = mean(rise_s, na.rm = TRUE),
+  mean_decay_s = mean(decay_s, na.rm = TRUE),
+  mean_tau_s = mean(tau_s, na.rm = TRUE),
+  mean_CaTD20_s = mean(CaTD20_s, na.rm = TRUE),
+  mean_CaTD50_s = mean(CaTD50_s, na.rm = TRUE),
+  mean_CaTD80_s = mean(CaTD80_s, na.rm = TRUE),
+  poly_drift_correction = use_poly_drift,
+  poly_order = ifelse(use_poly_drift, poly_order, NA)
+)
+summary_list
+
+wb <- createWorkbook()
+addWorksheet(wb, "PerTransient")
+writeData(wb, "PerTransient", peaks_df)
+addWorksheet(wb, "Summary")
+writeData(wb, "Summary", as.data.frame(summary_list))
+saveWorkbook(wb,
+             "_____.xlsx",
+             overwrite = TRUE)
+
+# ==============================
+# 10. Example transient plot with CaTDs
+# ==============================
+i <- 11  # example transient
+peak_idx <- peaks_df$peak_idx[i]
+baseline_val <- peaks_df$local_baseline[i]
+peak_val <- data$smoothed[peak_idx]
+
+CaTD20_level <- baseline_val + (1 - 0.2) * (peak_val - baseline_val)
+CaTD50_level <- baseline_val + (1 - 0.5) * (peak_val - baseline_val)
+CaTD80_level <- baseline_val + (1 - 0.8) * (peak_val - baseline_val)
+
+indices_20 <- calc_CaTD_indices(data$smoothed, peak_idx, baseline_val, 0.2)
+indices_50 <- calc_CaTD_indices(data$smoothed, peak_idx, baseline_val, 0.5)
+indices_80 <- calc_CaTD_indices(data$smoothed, peak_idx, baseline_val, 0.8)
+
+plot(time, data$smoothed, type="l", lwd=2, col="blue",
+     main=paste0("Transient ", i, " Analysis"),
+     xlab="Time (s)", ylab="DeltaF/F0")
+
+points(time[peak_idx], peak_val, col="red", pch=19)
+abline(h = baseline_val, col="green", lty=2)
+abline(h = CaTD20_level, col="purple", lty=3)
+abline(h = CaTD50_level, col="orange", lty=3)
+abline(h = CaTD80_level, col="pink", lty=3)
+
+abline(v = time[indices_20], col="purple", lty=2)
+abline(v = time[indices_50], col="orange", lty=2)
+abline(v = time[indices_80], col="pink", lty=2)
+
+text(time[peak_idx], peak_val + 0.05 * amplitude[i], "Peak", col="red")
+text(mean(time[indices_20]), CaTD20_level, "CaTD20", col="purple")
+text(mean(time[indices_50]), CaTD50_level, "CaTD50", col="orange")
+text(mean(time[indices_80]), CaTD80_level, "CaTD80", col="pink")
